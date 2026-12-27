@@ -172,6 +172,101 @@ fn network_scanner_opens_one_unsaved_pdf_in_transfer_order() {
     }
 }
 
+/// A flatbed scans one page at a time: the pages join one PDF, and a later scan that fails keeps the earlier pages.
+#[test]
+fn flatbed_pages_join_one_pdf_and_survive_a_failed_scan() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let session = pdfcraft_engine::Session::default();
+    let pages = [session.create_blank(300.0, 450.0, 1).unwrap(), session.create_blank(450.0, 300.0, 1).unwrap()];
+    let caps = r#"<s:ScannerCapabilities xmlns:s="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:p="http://www.pwg.org/schemas/2010/12/sm"><p:Version>2.62</p:Version><p:MakeAndModel>Test flatbed</p:MakeAndModel><s:PlatenInputCaps><s:MaxWidth>2550</s:MaxWidth><s:MaxHeight>4200</s:MaxHeight><s:SettingProfile><s:ColorMode>RGB24</s:ColorMode><p:DocumentFormat>application/pdf</p:DocumentFormat><s:DiscreteResolution><s:XResolution>300</s:XResolution><s:YResolution>300</s:YResolution></s:DiscreteResolution></s:SettingProfile></s:PlatenInputCaps></s:ScannerCapabilities>"#;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let server = std::thread::spawn(move || {
+        let (mut jobs, mut delivered) = (0usize, 0usize);
+        while !stopped.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            for line in (&mut reader).lines().map_while(Result::ok).take_while(|l| !l.is_empty()) {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let status = format!("<ScannerStatus><JobInfo><JobUri>/ScanJobs/{jobs}</JobUri><JobState>Completed</JobState></JobInfo></ScannerStatus>");
+            let (code, field, body): (u16, String, &[u8]) = if request.contains("ScannerCapabilities") {
+                (200, String::new(), caps.as_bytes())
+            } else if request.starts_with("POST") && jobs == pages.len() {
+                (500, String::new(), b"")
+            } else if request.starts_with("POST") {
+                jobs += 1;
+                (201, format!("Location: /eSCL/ScanJobs/{jobs}\r\n"), b"")
+            } else if request.contains("NextDocument") && delivered < jobs {
+                delivered += 1;
+                (200, String::new(), &pages[delivered - 1])
+            } else if request.contains("NextDocument") {
+                (410, String::new(), b"")
+            } else {
+                (200, String::new(), status.as_bytes())
+            };
+            let mut stream = reader.into_inner();
+            write!(stream, "HTTP/1.1 {code} Reply\r\n{field}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            stream.write_all(body).unwrap();
+        }
+    });
+    let jobs = Arc::new(ManualJobs::new());
+    let mut h = scripted(Arc::new(ScriptedFiles::new()), jobs.clone(), egui::vec2(1000.0, 800.0), |app| {
+        app.printer_source = Some(Arc::new(Vec::new));
+    });
+    let ctx = h.ctx.clone();
+    h.state_mut().run_command(&ctx, "create.scanner");
+    h.run_steps(3);
+    let press = |h: &mut Harness<'static, PdfCraftApp>, button: &str| {
+        h.get_by_role_and_label(Role::Button, button).click();
+        h.run_steps(2);
+        jobs.run_all();
+        h.run_steps(3);
+    };
+    press(&mut h, "Enter an IP address or hostname");
+    let field = h.get_by_role_and_label(Role::TextInput, "Scanner address");
+    field.click();
+    field.type_text(&address);
+    h.run_steps(3);
+    press(&mut h, "Connect");
+    press(&mut h, "Scan");
+    h.get_by_label_contains("1 page scanned");
+    assert!(h.state().session.docs().is_empty(), "the PDF waits until the person finishes the batch");
+    press(&mut h, "Scan another page");
+    h.get_by_label_contains("2 pages scanned");
+    press(&mut h, "Scan another page");
+    h.get_by_label_contains("The last scan stopped");
+    h.get_by_label_contains("2 pages scanned");
+    // Esc is a way out of the dialog, not a way to lose the pages.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    jobs.run_all();
+    h.run_steps(3);
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    let docs = h.state().session.docs();
+    assert_eq!(docs.len(), 1);
+    let sizes: Vec<_> = docs[0].info.pages.iter().map(|p| (p.width, p.height)).collect();
+    assert_eq!(sizes, [(300.0, 450.0), (450.0, 300.0)]);
+}
+
 /// A harness whose app asks `files` for its picks and runs its background work when the test steps `jobs`.
 fn scripted(
     files: Arc<ScriptedFiles>,

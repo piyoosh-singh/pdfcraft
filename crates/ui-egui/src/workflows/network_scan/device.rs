@@ -135,16 +135,16 @@ impl Connection {
         }
     }
 
-    pub(super) fn scan(self, settings: Settings, cancelled: impl Fn() -> bool + Sync, report: impl Fn(ScanEvent) + Sync) -> Result<Outcome, String> {
+    pub(super) fn scan(&self, settings: Settings, cancelled: impl Fn() -> bool + Sync, report: impl Fn(ScanEvent) + Sync) -> Result<Outcome, String> {
         let route = preferred(
             settings.source == pdfcraft_network_scan::Source::Duplex,
             self.driver_caps().is_some_and(|c| c.supports(settings)),
             self.network.iter().any(|(_, c)| c.supports(settings)),
         );
-        let network = self.network.into_iter().find(|(_, caps)| caps.supports(settings)).map(|(scanner, caps)| {
+        let network = self.network.iter().find(|(_, caps)| caps.supports(settings)).map(|(scanner, caps)| {
             let (cancelled, report) = (&cancelled, &report);
             move || {
-                let scanner = scanner.with_pdf_inspector(|pdf| {
+                let scanner = scanner.clone().with_pdf_inspector(|pdf| {
                     let bytes = std::sync::Arc::new(pdf);
                     let pages = pdfcraft_engine::Session::default()
                         .page_count_of("Scan.pdf", &bytes)
@@ -154,14 +154,14 @@ impl Connection {
                     }
                     Ok((std::sync::Arc::unwrap_or_clone(bytes), pages))
                 });
-                let result = scanner.acquire_with_progress(&caps, settings, cancelled, report)?;
+                let result = scanner.acquire_with_progress(caps, settings, cancelled, report)?;
                 report(ScanEvent::PreparingPdf);
                 Ok(Outcome::Scanned(combine(result.documents)?, result.warning))
             }
         });
         #[cfg(any(windows, target_os = "linux"))]
         if route == Some(Route::Driver)
-            && let Some((driver, _)) = self.native
+            && let Some((driver, _)) = &self.native
         {
             #[cfg(target_os = "linux")]
             let prepared = driver.prepare_until(settings, &cancelled);
