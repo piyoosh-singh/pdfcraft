@@ -99,6 +99,9 @@ pub struct PrintDraft {
     pub pending_setup_paper: Option<(String, String)>,
     /// The list of papers available for selection (standard PAPERS plus any detected from the driver).
     pub papers: Vec<(String, (f64, f64))>,
+    /// The chosen printer's hardware margins, read with its papers (see
+    /// [`print::Settings::margins`]); `None` until read, or when the driver does not say.
+    pub printer_margins: Option<(f64, f64)>,
     /// The sheet shown in the preview (0-based).
     pub sheet: usize,
     pub current_page: usize,
@@ -177,6 +180,7 @@ impl Default for PrintDraft {
             paper_overridden: false,
             pending_setup_paper: None,
             papers: default_papers(),
+            printer_margins: None,
             sheet: 0,
             current_page: 0,
             driver_options: None,
@@ -523,6 +527,7 @@ impl PrintDraft {
                 raster,
                 crops: Vec::new(),
                 area: Some(area),
+                margins: self.printer_margins,
             });
         }
         if self.cut_and_stack() && matches!(self.chosen_duplex(), Some(spool::Duplex::LongEdge | spool::Duplex::ShortEdge)) {
@@ -570,6 +575,7 @@ impl PrintDraft {
             raster: self.raster(),
             crops: self.crops.clone(),
             area: None,
+            margins: self.printer_margins,
         })
     }
 
