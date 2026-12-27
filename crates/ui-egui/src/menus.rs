@@ -121,8 +121,19 @@ const FILE: &[&str] = &[
     QUIT,
 ];
 /// File ▸ Create in Acrobat's groups: PDFs from a source, PDFs from several files, a blank page.
-const CREATE: &[&str] =
-    &["create.file", "create.images", "create.clipboard", SEP, "page.combine", "create.multiple", "create.multiple_separate", SEP, "create.blank"];
+const CREATE: &[&str] = &[
+    "create.file",
+    "create.images",
+    #[cfg(not(target_arch = "wasm32"))]
+    "create.scanner",
+    "create.clipboard",
+    SEP,
+    "page.combine",
+    "create.multiple",
+    "create.multiple_separate",
+    SEP,
+    "create.blank",
+];
 /// File ▸ Export in Acrobat's order: Word, PowerPoint, image and HTML; the other formats; the
 /// document's images.
 const EXPORT: &[&str] = &["export.docx", "export.pptx", "export.image", "export.html", SEP, "export.rtf", "export.text", SEP, "export.all_images"];
@@ -718,7 +729,7 @@ mod tests {
         assert_eq!(
             sections(submenu(file, "Create")),
             [
-                vec!["create.file", "create.images", "create.clipboard"],
+                vec!["create.file", "create.images", "create.scanner", "create.clipboard"],
                 vec!["page.combine", "create.multiple", "create.multiple_separate"],
                 vec!["create.blank"],
             ]
