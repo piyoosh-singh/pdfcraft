@@ -729,7 +729,7 @@ mod tests {
         assert_eq!(
             sections(submenu(file, "Create")),
             [
-                vec!["create.file", "create.images", "create.clipboard"],
+                vec!["create.file", "create.images", "create.scanner", "create.clipboard"],
                 vec!["page.combine", "create.multiple", "create.multiple_separate"],
                 vec!["create.blank"],
             ]

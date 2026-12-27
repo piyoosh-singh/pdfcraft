@@ -11,10 +11,11 @@ use craft::theme::Variant;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{ActivateOn, Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
+use craft::ui::display::Text;
 use craft::ui::list::{HueTarget, List, ListRow};
 use craft::ui::primitives::IconSpec;
 use craft::ui::sections::{DialogRole, FooterButton};
-use craft::ui::style::DataColor;
+use craft::ui::style::{DataColor, TypeRole};
 use craft::ui::text::TextField;
 use pdfcraft_network_scan::discovery::{self, Device};
 #[cfg(target_os = "linux")]
@@ -294,7 +295,7 @@ impl StackDialog for Picker {
                 let em = ui.text_style_height(&egui::TextStyle::Body);
                 ui.set_width((em * 30.0).min((ui.ctx().content_rect().width() - em * 3.0).max(em * 9.0)));
                 ui.horizontal(|ui| {
-                    ui.strong(tl!("Available devices"));
+                    Text::new(tl!("Available devices")).role(TypeRole::BodyStrong).show(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if Button::new(tl!("Refresh"))
                             .icon(IconId::new("rotate_cw"))
@@ -317,12 +318,13 @@ impl StackDialog for Picker {
                     });
                 });
                 if self.rows.is_empty() {
-                    ui.label(if self.searching { tl!("Looking for printers and scanners…") } else { tl!("No printers or scanners found.") });
+                    Text::new(if self.searching { tl!("Looking for printers and scanners…") } else { tl!("No printers or scanners found.") })
+                        .show(ui);
                 } else {
                     self.device_list(ui);
                 }
                 if let Some(message) = &self.message {
-                    ui.label(message);
+                    Text::new(message.clone()).show(ui);
                 }
                 ui.separator();
                 let arrow = if self.manual { "chevron_down" } else { "chevron_right" };

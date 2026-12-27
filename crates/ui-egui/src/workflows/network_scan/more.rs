@@ -1,6 +1,8 @@
-use craft::ui::contract::ShowContainer as _;
+use craft::ui::contract::{Show as _, ShowContainer as _};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, StackDialog, dialog_id};
+use craft::ui::display::Text;
 use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::TypeRole;
 
 const KEY: &str = "create.scanner.more";
 
@@ -30,14 +32,15 @@ impl StackDialog for ScanMore {
         Dialog::new(tl!("Create PDF from scanner"))
             .buttons(buttons)
             .show(ui, |ui, _| {
-                ui.strong(match self.scans {
+                let count = match self.scans {
                     1 => tl!("1 page scanned").to_string(),
                     n => crate::i18n::fmt(tl!("{count} pages scanned"), &[("count", &n.to_string())]),
-                });
+                };
+                Text::new(count).role(TypeRole::BodyStrong).show(ui);
                 if let Some(problem) = &self.problem {
-                    ui.label(crate::i18n::fmt(tl!("The last scan stopped: {reason}"), &[("reason", problem)]));
+                    Text::new(crate::i18n::fmt(tl!("The last scan stopped: {reason}"), &[("reason", problem)])).show(ui);
                 }
-                ui.label(tl!("To add a page, place it on the glass, then choose Scan another page."));
+                Text::new(tl!("To add a page, place it on the glass, then choose Scan another page.")).show(ui);
             })
             .output
             .result(|| ())
