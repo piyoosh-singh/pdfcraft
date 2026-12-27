@@ -125,6 +125,7 @@ pub struct OcrSettings {
     pub native_text_only: bool,
     /// Leave whole files that already have text alone (the batch flow's "Skip files that
     /// already contain text"; a skipped file is its own result bucket, never an OCR success).
+    /// A file one of whose pages is a picture without text is read, not skipped (#9151).
     pub skip_text_files: bool,
     /// Read pages even when the skip options would leave them alone ("Force OCR (override
     /// skip options)").
@@ -133,12 +134,14 @@ pub struct OcrSettings {
     pub engine: EngineChoice,
     /// How the engines' readings combine (see [`MergeStrategy`]).
     pub strategy: MergeStrategy,
-    /// Preprocessing, all off by default (a scan is passed through as rendered):
-    /// straighten pages scanned at 90°/180°/270°.
+    /// Preprocessing (a scan is passed through as rendered unless a step is on): straighten
+    /// pages scanned at 90°/180°/270°. On by default where the job's engine judges the turns
+    /// ([`OcrJob::run`], the desktop); off in the web build, whose steps take no judge and
+    /// where the ink's profile alone would turn a ruled form wrongly (#8484).
     pub auto_rotate: bool,
     /// Preprocessing: straighten skewed text lines.
     pub deskew: bool,
-    /// Preprocessing: 3×3 median filter.
+    /// Preprocessing: remove scan noise (a median filter on a noisy page, isolated specks on a clean one).
     pub denoise: bool,
     /// Preprocessing: Sauvola binarization.
     pub binarize: bool,
@@ -209,7 +212,7 @@ impl Default for OcrSettings {
             force_ocr: false,
             engine: EngineChoice::default(),
             strategy: MergeStrategy::default(),
-            auto_rotate: false,
+            auto_rotate: cfg!(not(target_arch = "wasm32")),
             deskew: false,
             denoise: false,
             binarize: false,
@@ -466,8 +469,8 @@ fn tesseract_version(program: &str) -> Option<String> {
 /// starts no process (the PATH search only looks at files), so a path here says where the
 /// engine looks, not that a program answers there; [`engines_status`], which reports it, does
 /// run the cached `--list-langs` probe and a cached `--version`. `None` when nothing is
-/// configured and the PATH holds no `tesseract` (or, on the web, when there is no process to
-/// run).
+/// configured and neither the PATH nor (on Windows) the Tesseract install folder under the
+/// program folders holds a `tesseract` (or, on the web, when there is no process to run).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn tesseract_program_path(configured: Option<&str>) -> Option<String> {
     match configured {
@@ -769,18 +772,37 @@ impl OcrJob {
     /// batch flow's "Skip files that already contain text" probe. A failed probe never
     /// enables a skip, so a page whose text cannot be read counts as no text there.
     pub fn has_text(&self) -> bool {
+        self.pages_with_text().contains(&true)
+    }
+
+    /// Whether "Skip files that already contain text" passes this file over: it has text, and
+    /// none of its pages is a picture without any (a scanned page among typed ones, #9151).
+    /// Such a file is read instead, where the page skip leaves its typed pages alone and the
+    /// scanned ones get their text. A page with neither text nor a picture is blank and
+    /// decides nothing.
+    pub fn is_text_file(&self) -> bool {
+        let text = self.pages_with_text();
+        let unread_picture = |(&page, &has_text): (&usize, &bool)| !has_text && self.native.get(page).copied().flatten().is_some();
+        text.contains(&true) && !self.pages.iter().zip(&text).any(unread_picture)
+    }
+
+    /// Per page of the job, in its order: the "has text" probe ([`page_has_text`]).
+    fn pages_with_text(&self) -> Vec<bool> {
         let mut r = PageRenderer::new(self.bytes.clone(), RenderConfig { password: self.password.as_deref().map(Arc::from), ..Default::default() });
-        self.pages.iter().any(|&page| {
-            let t = r.render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
-            page_has_text(t.text.as_ref())
-        })
+        self.pages
+            .iter()
+            .map(|&page| {
+                let t = r.render(RenderRequest { page, kind: RequestKind::Text, scale: 1.0, ..Default::default() });
+                page_has_text(t.text.as_ref())
+            })
+            .collect()
     }
 
     /// Read the pages. `progress(done, total)` is called before each page; returning `false`
     /// stops (the pages read so far are returned).
     pub fn run(self, recognizers: &Recognizers, mut progress: impl FnMut(usize, usize) -> bool) -> Vec<OcrPage> {
         let total = self.pages.len();
-        let mut steps = self.steps();
+        let mut steps = self.steps_judged_by(Some(recognizers.primary.clone()));
         let mut out = Vec::new();
         while progress(steps.done(), total) {
             match steps.next_page() {
@@ -796,10 +818,18 @@ impl OcrJob {
     /// Read the pages one at a time, preparing each page's image and recognising it separately:
     /// the web build prepares pages on the page and recognises them in Web Workers.
     pub fn steps(self) -> OcrSteps {
+        self.steps_judged_by(None)
+    }
+
+    /// [`OcrJob::steps`], with an engine at hand while pages are prepared: with auto-rotate on,
+    /// it settles the orientation of a page the ink's profile can't place, or would turn
+    /// wrongly, by reading the page turned each way (#8484). The web build's workers hold the
+    /// engines, so its steps go without.
+    pub fn steps_judged_by(self, judge: Option<Arc<dyn Recognizer>>) -> OcrSteps {
         let config =
             RenderConfig { password: self.password.as_deref().map(Arc::from), hide_comments: self.settings.native_text_only, ..Default::default() };
         let renderer = PageRenderer::new(self.bytes.clone(), config);
-        OcrSteps { job: self, renderer, next: 0 }
+        OcrSteps { job: self, renderer, next: 0, judge }
     }
 }
 
@@ -810,6 +840,8 @@ pub struct OcrSteps {
     job: OcrJob,
     renderer: PageRenderer,
     next: usize,
+    /// An engine that judges a page's orientation while it is prepared, when there is one.
+    judge: Option<Arc<dyn Recognizer>>,
 }
 
 impl OcrSteps {
@@ -880,7 +912,15 @@ impl OcrSteps {
         // fixed value, and a scan page larger than a sheet is measured on a sheet, as
         // `render_scale` measures it. Measured on its own page, a scan given one point per
         // pixel counted as 72 dpi and was enlarged past `MAX_SIDE`, so the page was skipped.
-        let pre = pdfcraft_ocr::preprocess::preprocess(
+        // With auto-rotate on and an engine at hand, the engine judges the turns the ink's
+        // profile can't settle: how many readable words it finds in the page turned each way.
+        let options = pdfcraft_ocr::RecognizeOptions { language: settings.language.clone() };
+        let judge = self
+            .judge
+            .as_ref()
+            .filter(|_| settings.auto_rotate)
+            .map(|engine| move |turned: &OcrImage| engine.recognize(turned, &options).ok().map(|lines| pdfcraft_ocr::readable_words(&lines)));
+        let pre = pdfcraft_ocr::preprocess::preprocess_with_judge(
             image,
             scale * 72.0 / self.job.sheet_fit(page),
             &pdfcraft_ocr::preprocess::PreprocessOptions {
@@ -889,6 +929,7 @@ impl OcrSteps {
                 denoise: settings.denoise,
                 binarize: settings.binarize,
             },
+            judge.as_ref().map(|j| j as &dyn Fn(&OcrImage) -> Option<usize>),
         )
         .map_err(|e| skip(&e.to_string()))?;
         Ok(OcrShot {
@@ -1330,8 +1371,9 @@ impl FileJob {
         let (session, id) = open_file(name, bytes.clone(), password, javascript)?;
         let job = session.ocr_job(id, &[], settings.clone()).ok_or("the document could not be read")?;
         // The skip-files probe runs before any engine work: a file with text needs no engine at
-        // all, and the original bytes come back unchanged.
-        if settings.skip_text_files && !settings.force_ocr && job.has_text() {
+        // all, and the original bytes come back unchanged. A file that also holds a scanned
+        // page without text is not such a file: it is read (#9151).
+        if settings.skip_text_files && !settings.force_ocr && job.is_text_file() {
             let pages = job
                 .pages
                 .iter()
@@ -1497,14 +1539,17 @@ mod tests {
         assert_eq!(EngineChoice::Tesseract.default_strategy(), MergeStrategy::PrimaryOnly);
     }
 
-    /// Settings default to today's behavior: ocrs, PrimaryOnly, no preprocessing, searchable.
+    /// Settings default to today's behavior: ocrs, PrimaryOnly, searchable, and no preprocessing
+    /// but auto-rotate, which is on where the engine judges the turns (the desktop) and off in
+    /// the web build, whose steps take no judge.
     #[test]
     fn settings_default_to_the_ocrs_status_quo() {
         let s = OcrSettings::default();
         assert_eq!(s.engine, EngineChoice::Ocrs);
         assert_eq!(s.strategy, MergeStrategy::PrimaryOnly);
         assert_eq!(s.output_mode, OutputMode::Searchable);
-        assert!(!s.auto_rotate && !s.deskew && !s.denoise && !s.binarize);
+        assert_eq!(s.auto_rotate, cfg!(not(target_arch = "wasm32")), "auto-rotate is on by default only where the engine judges the turns");
+        assert!(!s.deskew && !s.denoise && !s.binarize);
         assert_eq!(s.region, None);
         assert_eq!(s.low_confidence_threshold, 60.0);
         assert_eq!(s.tesseract_path, None, "no configured tesseract path by default: the PATH decides");
@@ -1805,14 +1850,15 @@ mod tests {
     }
 
     /// Beside a named add-on, "automatic" brings Tesseract along only for a language it reads as
-    /// named: a code it does not list (`pl`, `deu`, `pt-br`), alone or in a set, would be read as
+    /// named: a code it does not list (`zz`, `deu`, `pt-br`), alone or in a set, would be read as
     /// English and mixed into the add-on's text.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn tesseract_joins_an_addon_only_for_languages_it_reads_as_named() {
         let with = |engine, language: &str| second_engine_joins(&OcrSettings { engine, language: language.into(), ..Default::default() });
         assert!(with(EngineChoice::Auto, "en") && with(EngineChoice::Auto, "en+fr"));
-        for unread in ["pl", "deu", "pt-br", "pl+en", "en+deu"] {
+        assert!(with(EngineChoice::Auto, "pl") && with(EngineChoice::Auto, "pl+en"));
+        for unread in ["zz", "deu", "pt-br", "zz+en", "en+deu"] {
             assert!(!with(EngineChoice::Auto, unread), "{unread}");
         }
         assert!(!with(EngineChoice::Ocrs, "en"), "a named engine never takes a second");
@@ -1867,6 +1913,110 @@ mod tests {
         assert!(fake.calls() > 0, "the engine handed in read the page");
     }
 
+    /// A fake engine that reads words only from a page turned one way: portrait or landscape.
+    struct ReadsWhen {
+        portrait: bool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Recognizer for ReadsWhen {
+        fn id(&self) -> &'static str {
+            "fake"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        fn languages(&self) -> Vec<(String, String)> {
+            vec![("en".into(), "English".into())]
+        }
+        fn recognize(&self, image: &pdfcraft_ocr::OcrImage, _options: &pdfcraft_ocr::RecognizeOptions) -> Result<Vec<pdfcraft_ocr::Line>, OcrError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let reads = (image.height() > image.width()) == self.portrait;
+            let words = if reads { vec!["SHEET", "ONE", "TITLE", "BRACKET", "SCALE"] } else { vec!["T", "I"] };
+            Ok(vec![pdfcraft_ocr::Line { words: words.into_iter().map(|w| pdfcraft_ocr::Word::new(w, [1.0, 1.0, 9.0, 9.0], "fake")).collect() }])
+        }
+    }
+
+    /// A page of ruled lines both ways, as a form or line art: the ink's profile can't tell its
+    /// orientation, so an engine at hand reads the page turned each way and the turn it reads
+    /// best is made (#8484). Without an engine at hand the page is left as it stands.
+    #[test]
+    fn a_page_the_profile_cannot_place_is_turned_the_way_the_engine_reads() {
+        let (w, h) = (400u32, 300u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                if (y + 20) % 40 < 2 || (x + 20) % 40 < 2 {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i..i + 3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        let png = crate::export::encode_png(w, h, &rgba).unwrap();
+        let settings = OcrSettings { auto_rotate: true, force_ocr: true, ..Default::default() };
+        let shot = |judge: Option<Arc<dyn Recognizer>>| {
+            let mut s = Session::new();
+            let bytes = s.create_from_images(&[("grid.png".into(), png.clone())]).unwrap();
+            let id = s.open("grid.pdf", None, bytes, None).unwrap();
+            let job = s.ocr_job(id, &[0], settings.clone()).unwrap();
+            let mut steps = job.steps_judged_by(judge);
+            let shot = steps.next_page().unwrap().unwrap();
+            let image = shot.image().unwrap();
+            (image.width(), image.height())
+        };
+        let portrait = Arc::new(ReadsWhen { portrait: true, calls: std::sync::atomic::AtomicUsize::new(0) });
+        let (tw, th) = shot(Some(portrait.clone()));
+        assert!(th > tw, "turned to the way the engine reads: {tw}x{th}");
+        assert_eq!(portrait.calls.load(std::sync::atomic::Ordering::SeqCst), 4, "the four turns were judged");
+        let landscape = Arc::new(ReadsWhen { portrait: false, calls: std::sync::atomic::AtomicUsize::new(0) });
+        let (lw, lh) = shot(Some(landscape));
+        assert!(lw > lh, "left as it stands when that reads best: {lw}x{lh}");
+        let (nw, nh) = shot(None);
+        assert!(nw > nh, "no engine at hand: left as it stands: {nw}x{nh}");
+    }
+
+    /// The other half of the #8484 geometry, through the job: an upright ruled form with captions
+    /// against its column rules, which the ink's profile alone would turn sideways (the packing
+    /// slip of #8484). The engine at hand reads it better as it stands and the page keeps its way
+    /// up; without an engine the profile's turn is made, as before.
+    #[test]
+    fn an_upright_form_the_profile_would_turn_keeps_its_way_up_through_the_job() {
+        let (w, h) = (400u32, 300u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        let mut fill = |x0: u32, y0: u32, x1: u32, y1: u32| {
+            for y in y0..y1.min(h) {
+                for x in x0..x1.min(w) {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i..i + 3].copy_from_slice(&[0, 0, 0]);
+                }
+            }
+        };
+        for x in (20..w).step_by(40) {
+            fill(x, 0, x + 2, h);
+            for top in [60, 140, 220] {
+                fill(x + 2, top, x + 22, top + 14);
+            }
+        }
+        let png = crate::export::encode_png(w, h, &rgba).unwrap();
+        let settings = OcrSettings { auto_rotate: true, force_ocr: true, ..Default::default() };
+        let shot = |judge: Option<Arc<dyn Recognizer>>| {
+            let mut s = Session::new();
+            let bytes = s.create_from_images(&[("form.png".into(), png.clone())]).unwrap();
+            let id = s.open("form.pdf", None, bytes, None).unwrap();
+            let job = s.ocr_job(id, &[0], settings.clone()).unwrap();
+            let mut steps = job.steps_judged_by(judge);
+            let shot = steps.next_page().unwrap().unwrap();
+            let image = shot.image().unwrap();
+            (image.width(), image.height())
+        };
+        let landscape = Arc::new(ReadsWhen { portrait: false, calls: std::sync::atomic::AtomicUsize::new(0) });
+        let (lw, lh) = shot(Some(landscape.clone()));
+        assert!(lw > lh, "kept its way up when the engine reads it so: {lw}x{lh}");
+        assert_eq!(landscape.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "the page as it stands and the profile's turn were read");
+        let (nw, nh) = shot(None);
+        assert!(nh > nw, "no engine at hand: the profile's sideways turn is made: {nw}x{nh}");
+    }
+
     /// Skip-files: a file that already has text is passed over entirely — the engine never
     /// runs, the original bytes come back, and the result is its own skipped bucket.
     #[test]
@@ -1882,6 +2032,31 @@ mod tests {
         assert!(out.skipped() && out.words() == 0);
     }
 
+    /// Skip-files reads a file that holds a scanned page among typed ones (#9151): the typed
+    /// page is left alone by the page skip, the scanned one gets its text, and the result is
+    /// an OCR success. A blank page beside typed ones does not make the file one to read.
+    #[test]
+    fn skip_files_reads_a_text_file_that_holds_a_scanned_page() {
+        let s = Session::new();
+        let typed = s.create_from_text("t", "Already typed here").unwrap();
+        let picture = export::encode_png(200, 300, &vec![255; 200 * 300 * 4]).unwrap();
+        let scan = s.create_from_images(&[("scan.png".into(), picture)]).unwrap();
+        let mixed = s.combine(&[("t.pdf".into(), typed.clone()), ("scan.pdf".into(), scan)]).unwrap();
+        let (r, fake) = fake_recognizers();
+        let settings = OcrSettings { skip_text_files: true, ..Default::default() };
+        let out = recognize_file("mixed.pdf", mixed, None, settings.clone(), &r, true, |_, _| true).unwrap();
+        assert_eq!(fake.calls(), 1, "only the scanned page was read");
+        assert_eq!(out.file_skipped, None);
+        assert_eq!(out.pages[0].skipped.as_deref(), Some("the page already contains text"));
+        assert_eq!((out.pages[1].skipped.clone(), out.pages[1].words.len()), (None, 1));
+
+        let blank = s.create_blank(200.0, 300.0, 1).unwrap();
+        let with_blank = s.combine(&[("t.pdf".into(), typed), ("blank.pdf".into(), blank)]).unwrap();
+        let out = recognize_file("blank.pdf", with_blank, None, settings, &r, true, |_, _| true).unwrap();
+        assert_eq!(fake.calls(), 1, "the engine did not run again");
+        assert_eq!(out.file_skipped.as_deref(), Some("the file already contains text"));
+    }
+
     /// Force OCR overrides the file skip: the file is read even though it has text, and the
     /// result is an OCR success (new bytes, words placed), never a skipped bucket.
     #[test]
@@ -1889,7 +2064,8 @@ mod tests {
         let s = Session::new();
         let bytes = s.create_from_text("t", "Already typed here").unwrap();
         let (r, fake) = fake_recognizers();
-        let settings = OcrSettings { skip_text_files: true, force_ocr: true, ..Default::default() };
+        // Auto-rotate off: the judge's readings of the turned page (#8484) would count as calls.
+        let settings = OcrSettings { skip_text_files: true, force_ocr: true, auto_rotate: false, ..Default::default() };
         let out = recognize_file("t.pdf", bytes, None, settings, &r, true, |_, _| true).unwrap();
         assert_eq!(fake.calls(), 1);
         assert_eq!(out.file_skipped, None);
@@ -1903,7 +2079,7 @@ mod tests {
         let s = Session::new();
         let bytes = s.create_from_text("t", "A page with text").unwrap();
         let (r, fake) = fake_recognizers();
-        let settings = OcrSettings { force_ocr: true, ..Default::default() };
+        let settings = OcrSettings { force_ocr: true, auto_rotate: false, ..Default::default() };
         let out = recognize_file("t.pdf", bytes, None, settings, &r, true, |_, _| true).unwrap();
         assert_eq!(fake.calls(), 1, "the page's own text did not stop the run");
         assert_eq!(out.pages[0].skipped, None);
@@ -1999,7 +2175,7 @@ mod tests {
         let skip = OcrSettings { skip_text_files: true, ..Default::default() };
         let Ok(Opened::Skipped(out)) = FileJob::open("t.pdf", bytes.clone(), None, skip, true) else { panic!("the file should be skipped") };
         assert_eq!(out.file_skipped.as_deref(), Some("the file already contains text"));
-        let force = OcrSettings { force_ocr: true, ..Default::default() };
+        let force = OcrSettings { force_ocr: true, auto_rotate: false, ..Default::default() };
         let Ok(Opened::Read(mut file)) = FileJob::open("t.pdf", bytes.clone(), None, force.clone(), true) else { panic!("the file should be read") };
         let pages = file.job.take().unwrap().run(&r, |_, _| true);
         let out = file.finish(pages).unwrap();
@@ -2457,16 +2633,20 @@ mod tests {
     /// `auto_rotate` or `deskew` on. Preprocessing counted them at 72 dpi and enlarged them
     /// 4.17 times, past `MAX_SIDE`, so the page was skipped. Measured on a sheet, as
     /// `render_scale` measures them, an A4 scan at 300 dpi is left as it is and one at 216 dpi
-    /// is enlarged to 300 dpi on a sheet.
+    /// is enlarged to 300 dpi on a sheet by a stroke step (deskew). Auto-rotate alone reads the
+    /// page as rendered (#8484), so with it neither page is resampled.
     #[test]
     fn preprocessing_measures_a_page_box_given_in_pixels_on_a_sheet() {
         let mut s = Session::new();
         let page = |w: u32, h: u32| export::encode_png(w, h, &vec![255; (w * h * 4) as usize]).unwrap();
         let bytes = s.create_from_images(&[("300.png".into(), page(2480, 3508)), ("216.png".into(), page(1785, 2526))]).unwrap();
         let id = s.open("scan.pdf", None, bytes, None).unwrap();
-        for settings in [OcrSettings { auto_rotate: true, ..Default::default() }, OcrSettings { deskew: true, ..Default::default() }] {
+        for (settings, wants) in [
+            (OcrSettings { auto_rotate: true, ..Default::default() }, [[2480, 3508], [1785, 2526]]),
+            (OcrSettings { deskew: true, ..Default::default() }, [[2480, 3508], [2480, 3509]]),
+        ] {
             let mut steps = s.ocr_job(id, &[], settings).unwrap().steps();
-            for want in [[2480, 3508], [2480, 3509]] {
+            for want in wants {
                 let shot = match steps.next_page() {
                     Some(Ok(shot)) => shot,
                     Some(Err(skipped)) => panic!("page {} skipped: {:?}", skipped.page, skipped.skipped),

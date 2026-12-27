@@ -1,11 +1,12 @@
 //! Preprocessing: a pure function between the page raster and recognition, in fixed order —
-//! (a) DPI normalization, then the four opt-in steps (b) orientation, (c) deskew, (d) denoise,
-//! (e) binarization. Normalization exists for those steps (their windows and thresholds are
-//! calibrated for 300 dpi), so it runs only when at least one of them is on: with every step
-//! off the raster is handed to the engines exactly as it was rendered. (Enlarging a render
-//! on its own changes what the models read: a 72 dpi scan of "due: €250" read as "ue: ?250"
-//! after a 4× bilinear enlargement.) Everything is plain Rust on the RGBA raster: no
-//! Leptonica, no process, no new dependencies.
+//! (a) DPI normalization, then the four steps (b) orientation, (c) deskew, (d) denoise,
+//! (e) binarization. Normalization exists for the stroke steps (c) to (e) (their windows and
+//! thresholds are calibrated for 300 dpi), so it runs only when at least one of them is on:
+//! otherwise the raster is handed to the engines exactly as it was rendered, turned upright if
+//! need be. (Enlarging a render on its own changes what the models read: a 72 dpi scan of
+//! "due: €250" read as "ue: ?250" after a 4× bilinear enlargement.) Orientation needs no
+//! enlarging: the ink's profile bands at any resolution and the judge is shown the page shrunk.
+//! Everything is plain Rust on the RGBA raster: no Leptonica, no process, no new dependencies.
 //!
 //! Every geometric step records its inverse; the result carries one exact
 //! [`InverseTransform`] (an affine map, composed in f64), and callers map every word box
@@ -16,23 +17,28 @@
 
 use crate::{MAX_PIXELS, MAX_SIDE, OcrError, OcrImage};
 
-/// The four opt-in steps. All off by default: a scan is passed through as rendered.
+/// The four steps. All off here by default (a scan is passed through as rendered); the engine's
+/// settings say which are on, auto-rotate among them where the engine judges the turns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PreprocessOptions {
     /// Detect pages scanned at 90°/180°/270° and turn them upright.
     pub auto_rotate: bool,
     /// Straighten skewed text lines.
     pub deskew: bool,
-    /// 3×3 median filter (salt-and-pepper noise).
+    /// Remove scan noise: a 3×3 median filter on a noisy page, specks of one or two pixels on a
+    /// page with a few all over it (under 100 dpi the median too), and on a clean one isolated
+    /// pixels only, at 300 dpi or more (under that, a full stop can be a single pixel, and stays).
     pub denoise: bool,
-    /// Sauvola binarization (window 8, k 0.34).
+    /// Sauvola binarization (window 8, k 0.34); a page already in black and white, blended
+    /// edges included, is left alone.
     pub binarize: bool,
 }
 
 impl PreprocessOptions {
-    /// Whether any step is on (and so the raster is normalized to 300 dpi first).
-    pub fn any(&self) -> bool {
-        self.auto_rotate || self.deskew || self.denoise || self.binarize
+    /// Whether a step that looks at strokes is on (and so the raster is normalized to 300 dpi
+    /// first): deskew, denoise and binarize. Orientation reads the page as rendered.
+    pub fn resamples(&self) -> bool {
+        self.deskew || self.denoise || self.binarize
     }
 }
 
@@ -49,26 +55,72 @@ pub struct Preprocessed {
     pub dpi: f32,
 }
 
+/// What an engine makes of a candidate orientation: how many readable words it finds in the
+/// image ([`crate::readable_words`]), or `None` when it can't read it at all. Given to
+/// [`preprocess_with_judge`] by a caller that has an engine; the images it sees are small
+/// (the page shrunk to [`JUDGE_SIDE`]) and turned.
+pub type OrientationJudge<'a> = &'a dyn Fn(&OcrImage) -> Option<usize>;
+
 /// Preprocess `image` (rendered at `source_dpi`) per `options`, in the fixed order. The image
 /// is consumed: the common path (every step off, or a no-op) hands the raster back without
-/// copying it, and a step that rewrites pixels replaces it.
+/// copying it, and a step that rewrites pixels replaces it. Orientation is judged by the ink's
+/// profile alone; see [`preprocess_with_judge`] for a recognizer's say.
 pub fn preprocess(image: OcrImage, source_dpi: f32, options: &PreprocessOptions) -> Result<Preprocessed, OcrError> {
+    preprocess_with_judge(image, source_dpi, options, None)
+}
+
+/// [`preprocess`], with an engine's `judge` to settle the orientation where the ink's profile
+/// can't (a drawing, mostly line art, bands along both axes) or would turn a page wrongly (a
+/// ruled form with a few words): the turn an engine reads best wins (#8484).
+pub fn preprocess_with_judge(
+    image: OcrImage,
+    source_dpi: f32,
+    options: &PreprocessOptions,
+    judge: Option<OrientationJudge<'_>>,
+) -> Result<Preprocessed, OcrError> {
     let mut current = image;
     let mut inverse = InverseTransform::identity();
-    // (a) DPI normalization: for the steps below, a scan under 300 dpi is enlarged by 300/src so
-    // they see letter-sized strokes. With every step off nothing is resampled. A broken dpi
-    // (zero, negative, NaN) is left alone.
+    // A broken dpi (zero, negative, NaN) counts as 300.
     let mut dpi = if source_dpi.is_finite() && source_dpi >= 1.0 { source_dpi } else { 300.0 };
-    if options.any() && dpi < 300.0 {
+    // 300 dpi worked out in f32 from the page's size can come out as 299.99997.
+    if (dpi - 300.0).abs() < 0.01 {
+        dpi = 300.0;
+    }
+    // What the page needs is judged on the pixels as scanned: enlarging turns the hard edges of
+    // a black-and-white page grey and smooths noise.
+    let (w, h) = (current.width as usize, current.height as usize);
+    let gray = if options.denoise || options.binarize { grayscale(&current) } else { Vec::new() };
+    let options = PreprocessOptions { binarize: options.binarize && !is_bilevel(&gray, w, h), ..*options };
+    let noisy = options.denoise && is_noisy(&gray, w, h);
+    let speckled = options.denoise && !noisy && is_speckled(&gray, w, h);
+    // Under 100 dpi whole letters are drawn in strokes of one pixel, and taking two-pixel specks
+    // eats them: a speckled page gets the median there. The limit is 99 because a 100 dpi scan
+    // measures a little less when its page box was rounded up to whole points.
+    let median = noisy || (speckled && dpi < 99.0);
+    if options.denoise && !median {
+        // On a page speckled all over, specks of two pixels go as well, and with them the end
+        // pixels of strokes one pixel wide. On any other page under 300 dpi a lone pixel can be a
+        // decimal point or the dot of an "i", so it stays.
+        let alike = if speckled { Some(1) } else { (dpi >= 300.0).then_some(0) };
+        if let Some(alike) = alike {
+            current = median3(&current, |x, y| is_speck(&gray, w, h, x, y, alike));
+        }
+    }
+    drop(gray);
+    // (a) DPI normalization: for the steps below, a scan under 300 dpi is enlarged by 300/src so
+    // they see letter-sized strokes. With those off nothing is resampled, so a page that is only
+    // turned upright is read as rendered.
+    if options.resamples() && dpi < 300.0 {
         let scale = f64::from(300.0 / dpi);
         current = resize_bilinear(&current, scale)?;
         inverse = compose(&inverse, &InverseTransform::scale(1.0 / scale));
         dpi = 300.0;
     }
-    // (b) Orientation: turn 90/180/270 scans upright (opt-in, skipped for small images).
+    // (b) Orientation: turn 90/180/270 scans upright (opt-in; an image under 32 px on a side or
+    // without ink is left as it is, judge or no judge).
     if options.auto_rotate {
         let (w, h) = (current.width, current.height);
-        let turns = detect_orientation(&current);
+        let turns = choose_orientation(&current, judge)?;
         if turns != 0 {
             current = rotate_quarter_turns(&current, turns);
             inverse = compose(&inverse, &inverse_quarter_turns(turns, w, h));
@@ -83,12 +135,13 @@ pub fn preprocess(image: OcrImage, source_dpi: f32, options: &PreprocessOptions)
         current = straightened;
         inverse = compose(&inverse, &back);
     }
-    // (d) Denoise: 3×3 median with edge clamping (opt-in; dimensions never change).
-    if options.denoise {
-        current = median3(&current);
+    // (d) Denoise: 3×3 median with edge clamping (opt-in; dimensions never change). Any other
+    // page lost at most its specks, above: a median erases strokes one pixel wide.
+    if median {
+        current = median3(&current, |_, _| true);
     }
     // (e) Binarize: Sauvola (window 8, k 0.34) via an integral image (opt-in); dark ink stays
-    // dark and paper stays light.
+    // dark and paper stays light. A no-op on a page that is already black and white.
     if options.binarize {
         current = sauvola(&current);
     }
@@ -220,6 +273,88 @@ fn grayscale(image: &OcrImage) -> Vec<u8> {
 /// How the page must be turned (quarter turns, clockwise) to read upright.
 type QuarterTurns = u32;
 
+/// What the ink's profile makes of a page's orientation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    /// One axis bands clearly and one turn within it is clearly bottom-heavy.
+    Clear(QuarterTurns),
+    /// The axes band alike (line art, a ruled form), or neither turn is bottom-heavy.
+    Unsure,
+}
+
+/// The longest side (pixels) of the image an [`OrientationJudge`] is shown: a page shrunk to
+/// this reads well enough to tell words from noise at a quarter of the cost of the full page,
+/// and a shrunk page turned four ways costs about one full page.
+pub const JUDGE_SIDE: u32 = 1200;
+/// The lead in readable words over the page as it stands that is still noise, not a reading: a
+/// turn is made only when it finds more than this many more.
+const JUDGE_MARGIN: usize = 2;
+/// Readable words in the page as it stands that settle it is upright or upside down, not
+/// sideways: text read sideways comes to almost nothing (the sideways shop drawings of #8484
+/// read 1 to 12 words that way and 32 to 81 turned right), so a page read this well is
+/// checked for the upside-down turn only, and the two sideways readings are saved.
+const READS_WELL: usize = 40;
+
+/// The correction for a page scanned sideways or upside down: the ink's profile
+/// ([`profile_orientation`]) where it is clear and confirmed, or the turn `judge` reads best.
+/// Without a judge the profile's clear answer stands and anything less clear is a no-op, as
+/// before. With one: a clear turn is made only if the judge reads the turned page at least as
+/// well as the page as it stands (a ruled form fools the profile, #8484), and an unsure
+/// profile puts the turns to the judge, all three when the page as it stands reads poorly and
+/// the upside-down one alone when it reads well ([`READS_WELL`]); the page as it stands wins
+/// ties and anything within [`JUDGE_MARGIN`] of it. The judge sees the page shrunk to
+/// [`JUDGE_SIDE`]; a judge that can't read any turn leaves the profile's answer in place. An
+/// image with nothing to profile (under 32 px on a side, or without ink) is left as it is,
+/// judge or no judge.
+fn choose_orientation(image: &OcrImage, judge: Option<OrientationJudge<'_>>) -> Result<QuarterTurns, OcrError> {
+    // Nothing to profile is nothing to turn and nothing for a judge to read: the step is a
+    // no-op before any engine is asked.
+    let Some(profile) = profile_orientation(image) else { return Ok(0) };
+    let fallback = match profile {
+        Profile::Clear(k) => k,
+        Profile::Unsure => 0,
+    };
+    let Some(judge) = judge else { return Ok(fallback) };
+    if profile == Profile::Clear(0) {
+        return Ok(0);
+    }
+    let small = judge_image(image)?;
+    let read = |k: QuarterTurns| {
+        let turned;
+        let shown = if k == 0 {
+            &small
+        } else {
+            turned = rotate_quarter_turns(&small, k);
+            &turned
+        };
+        judge(shown).map(|words| (k, words))
+    };
+    let Some((_, as_it_stands)) = read(0) else { return Ok(fallback) };
+    let others: &[QuarterTurns] = match profile {
+        Profile::Clear(k) => &[k],
+        Profile::Unsure if as_it_stands >= READS_WELL => &[2],
+        Profile::Unsure => &[1, 2, 3],
+    };
+    let best = others.iter().filter_map(|&k| read(k)).max_by_key(|&(_, words)| words);
+    Ok(match best {
+        Some((k, words)) if words > as_it_stands.saturating_add(JUDGE_MARGIN) => k,
+        // A clear turn the judge reads no worse than the page as it stands keeps the profile's
+        // answer; one it reads worse is declined.
+        Some((k, words)) if profile == Profile::Clear(k) && words >= as_it_stands => k,
+        _ => 0,
+    })
+}
+
+/// The image a judge is shown: the page shrunk so its longest side is [`JUDGE_SIDE`], or the
+/// page itself when it is no larger.
+fn judge_image(image: &OcrImage) -> Result<OcrImage, OcrError> {
+    let longest = image.width.max(image.height);
+    if longest <= JUDGE_SIDE {
+        return Ok(image.clone());
+    }
+    resize_bilinear(image, f64::from(JUDGE_SIDE) / f64::from(longest))
+}
+
 /// Detect the correction for pages scanned sideways or upside down. Method (documented,
 /// panic-free, no OCR): ink is everything darker than the midpoint between the darkest and
 /// lightest pixel; for each candidate correction (0/90/180/270 clockwise) the ink's row
@@ -227,20 +362,21 @@ type QuarterTurns = u32;
 /// upright text lines band sharply, turned text does not). The best-banding axis wins when it
 /// beats the other axis by a factor of 1.3; within the winning axis the line bands'
 /// bottom-heaviness (real text carries more ink below each line's middle — baselines and
-/// descenders) picks the quarter turn, with a 15%-of-ink margin. Anything less clear is a
-/// no-op (`0`), and images under 32 px are never judged.
-fn detect_orientation(image: &OcrImage) -> QuarterTurns {
+/// descenders) picks the quarter turn, with a 15%-of-ink margin. Anything less clear is
+/// [`Profile::Unsure`]. `None` where there is nothing to profile: an image under 32 px on a
+/// side, or one without ink; such an image is never turned and never put to a judge.
+fn profile_orientation(image: &OcrImage) -> Option<Profile> {
     if image.min_side() < 32 {
-        return 0;
+        return None;
     }
     let gray = grayscale(image);
-    let (Some(lo), Some(hi)) = (gray.iter().min(), gray.iter().max()) else { return 0 };
+    let (Some(lo), Some(hi)) = (gray.iter().min(), gray.iter().max()) else { return None };
     let t = (*lo as u32 + *hi as u32) / 2;
     let ink: Vec<bool> = gray.iter().map(|&g| (g as u32) < t).collect();
     let (w, h) = (image.width as usize, image.height as usize);
     let total: u64 = ink.iter().filter(|i| **i).count() as u64;
     if total == 0 {
-        return 0;
+        return None;
     }
     // The ink grid rotated by k quarter turns (clockwise), as row profiles.
     let mut scores = [0.0f64; 4];
@@ -255,28 +391,38 @@ fn detect_orientation(image: &OcrImage) -> QuarterTurns {
     let (vertical_pair, horizontal_pair) = ((scores[0], scores[2]), (scores[1], scores[3]));
     let row_axis = vertical_pair.0.max(vertical_pair.1);
     let column_axis = horizontal_pair.0.max(horizontal_pair.1);
-    if row_axis >= column_axis {
+    let heavy = |k: usize| asyms[k] > 0.15 * total as f64;
+    Some(if row_axis >= column_axis {
         if row_axis < column_axis * 1.3 {
-            return 0; // the axes are too close to call
+            return Some(Profile::Unsure); // the axes are too close to call
         }
-        if asyms[0] > 0.15 * total as f64 {
-            0
-        } else if asyms[2] > 0.15 * total as f64 {
-            2
+        if heavy(0) {
+            Profile::Clear(0)
+        } else if heavy(2) {
+            Profile::Clear(2)
         } else {
-            0 // the bands are not clearly bottom-heavy either way: no-op
+            Profile::Unsure // the bands are not clearly bottom-heavy either way
         }
     } else {
         if column_axis < row_axis * 1.3 {
-            return 0;
+            return Some(Profile::Unsure);
         }
-        if asyms[1] > 0.15 * total as f64 {
-            1
-        } else if asyms[3] > 0.15 * total as f64 {
-            3
+        if heavy(1) {
+            Profile::Clear(1)
+        } else if heavy(3) {
+            Profile::Clear(3)
         } else {
-            0
+            Profile::Unsure
         }
+    })
+}
+
+/// [`profile_orientation`] as a turn: the clear answer, or no turn.
+#[cfg(test)]
+fn detect_orientation(image: &OcrImage) -> QuarterTurns {
+    match profile_orientation(image) {
+        Some(Profile::Clear(k)) => k,
+        _ => 0,
     }
 }
 
@@ -437,13 +583,129 @@ fn deskew_rotate(image: &OcrImage, angle_deg: f64) -> (OcrImage, InverseTransfor
     (OcrImage::new(w, h, out).unwrap_or_else(|_| image.clone()), back)
 }
 
-/// 3×3 median filter on each colour channel, edges clamped (border pixels replicate);
-/// dimensions and alpha are unchanged.
-fn median3(image: &OcrImage) -> OcrImage {
+/// Whether a page is already black and white: nearly every pixel is near black or near white
+/// (within an eighth of the range) or lies on the edge between the two, touching both. Rendering
+/// a 1-bit scan blends such edges. The other greys, a pale stroke for instance, may be at most
+/// one for every 20 black pixels (blended hairlines); counting them against the ink and not the
+/// page keeps wide margins from hiding them. In the last row and column a render blends ink with
+/// the white outside the page, so there touching black is enough.
+fn is_bilevel(gray: &[u8], w: usize, h: usize) -> bool {
+    let (mut black, mut stray) = (0usize, 0usize);
+    for (y, row) in gray.chunks_exact(w.max(1)).enumerate() {
+        for (x, &g) in row.iter().enumerate() {
+            if g < 32 {
+                black += 1;
+            } else if g < 224 {
+                let last = x + 1 == w || y + 1 == h;
+                let near = |ink: bool| neighbours(gray, w, h, x, y).any(|v| if ink { v < 32 } else { v >= 224 });
+                stray += usize::from(!(near(true) && (last || near(false))));
+            }
+        }
+    }
+    stray * 20 <= black
+}
+
+/// The pixels around `x`, `y`: eight, fewer at the edges of the page.
+fn neighbours(gray: &[u8], w: usize, h: usize, x: usize, y: usize) -> impl Iterator<Item = u8> {
+    (y.saturating_sub(1)..(y + 2).min(h))
+        .flat_map(move |ny| (x.saturating_sub(1)..(x + 2).min(w)).map(move |nx| (nx, ny)))
+        .filter(move |&at| at != (x, y))
+        .filter_map(move |(nx, ny)| gray.get(ny * w + nx).copied())
+}
+
+/// Whether a page is noisy all over, with grain or with salt and pepper.
+///
+/// Grain: at least half of the horizontally adjacent pixels differ by more than 8 levels. Most
+/// of a page is flat paper, so the median difference measures the grain and not the text;
+/// Gaussian noise of standard deviation σ gives about 0.95 σ, and grain under 8 levels is too
+/// faint next to ink to be worth the thin strokes a median costs.
+///
+/// Salt and pepper leaves most neighbours equal, so it is measured by its specks: at least 3
+/// pixels in 100 isolated, or, where the noise is dense enough for specks to touch, 7 in 100 with
+/// at most one neighbour like them. Black pixels scattered over 5% to 30% of a page exceed that;
+/// small type at a low resolution stays under both.
+fn is_noisy(gray: &[u8], w: usize, h: usize) -> bool {
+    let (mut rough, mut pairs) = (0usize, 0usize);
+    for row in gray.chunks_exact(w.max(1)) {
+        pairs += row.len() - 1;
+        rough += row.iter().zip(row.iter().skip(1)).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+    }
+    if pairs > 0 && rough * 2 >= pairs {
+        return true;
+    }
+    let specks = |alike: usize| (0..h).map(|y| (0..w).filter(|&x| is_speck(gray, w, h, x, y, alike)).count()).sum::<usize>();
+    specks(0) * 100 >= gray.len() * 3 || specks(1) * 100 >= gray.len() * 7
+}
+
+/// Whether specks too few for [`is_noisy`] are spread all over the page, as dust on a scan is.
+///
+/// Counting them is not enough: small type full of decimal points has more lone pixels than a
+/// lightly speckled page. But points stay with the type, and dust also falls on the bare paper. So
+/// the page is cut into squares of 32 pixels, those with more strokes than specks are left out,
+/// and three in four of the others must hold specks. Specks on one pixel in 700 give about that.
+/// Fewer than 8 such squares, a small crop for instance, prove nothing. Nor do the dots of dotted
+/// lines and screens ([`in_line`]): a square counts when at least one speck in six is not one.
+fn is_speckled(gray: &[u8], w: usize, h: usize) -> bool {
+    const SIDE: usize = 32;
+    let grey = |x: usize, y: usize| gray.get(y * w + x).copied().unwrap_or(255);
+    let lone: Vec<bool> = (0..h).flat_map(|y| (0..w).map(move |x| is_speck(gray, w, h, x, y, 0))).collect();
+    let (mut bare, mut speckled) = (0usize, 0usize);
+    for top in (0..h).step_by(SIDE) {
+        for left in (0..w).step_by(SIDE) {
+            let square = || (top..(top + SIDE).min(h)).flat_map(move |y| (left..(left + SIDE).min(w)).map(move |x| (x, y)));
+            let paper = square().map(|(x, y)| grey(x, y)).max().unwrap_or(255);
+            let is_ink = |&(x, y): &(usize, usize)| paper - grey(x, y) >= 64;
+            let is_lone = |&(x, y): &(usize, usize)| lone.get(y * w + x) == Some(&true);
+            let ink = square().filter(is_ink).count();
+            let specks = square().filter(is_ink).filter(is_lone).count();
+            if specks * 2 >= ink {
+                bare += 1;
+                let dust = square().filter(is_ink).filter(is_lone).filter(|&(x, y)| !in_line(&lone, w, x, y)).count();
+                speckled += usize::from(specks > 0 && dust * 6 >= specks);
+            }
+        }
+    }
+    speckled >= 8 && speckled * 4 >= bare * 3
+}
+
+/// Whether the lone pixel at `x`, `y` is a dot of a dotted line or a screen: another one lies
+/// within 10 pixels, and one more just as far on the opposite side, give or take a pixel, since the
+/// dots of a slanted or curved line are not evenly spaced.
+fn in_line(lone: &[bool], w: usize, x: usize, y: usize) -> bool {
+    const REACH: isize = 10;
+    let at = |dx: isize, dy: isize| match (x.checked_add_signed(dx), y.checked_add_signed(dy)) {
+        (Some(nx), Some(ny)) => nx < w && lone.get(ny * w + nx) == Some(&true),
+        _ => false,
+    };
+    let offsets = (-REACH..=REACH).flat_map(|dy| (-REACH..=REACH).map(move |dx| (dx, dy)));
+    offsets
+        .filter(|&offset| offset != (0, 0))
+        .any(|(dx, dy)| at(dx, dy) && [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(ex, ey)| at(ex - dx, ey - dy)))
+}
+
+/// Whether the pixel at `x`, `y` is a speck: darker than its neighbours, or lighter than them, by
+/// a quarter of the range, all but `alike` of them. A pixel of a stroke has neighbours like it.
+fn is_speck(gray: &[u8], w: usize, h: usize, x: usize, y: usize, alike: usize) -> bool {
+    let Some(&g) = gray.get(y * w + x) else { return false };
+    let (mut around, mut lighter, mut darker) = (0usize, 0usize, 0usize);
+    for v in neighbours(gray, w, h, x, y) {
+        around += 1;
+        lighter += usize::from(v.saturating_sub(g) >= 64);
+        darker += usize::from(g.saturating_sub(v) >= 64);
+    }
+    lighter.max(darker) + alike >= around
+}
+
+/// 3×3 median filter on each colour channel of the pixels `at` selects, edges clamped (border
+/// pixels replicate); dimensions and alpha are unchanged.
+fn median3(image: &OcrImage, at: impl Fn(usize, usize) -> bool) -> OcrImage {
     let (w, h) = (image.width as usize, image.height as usize);
     let mut out = image.rgba.clone();
     for (i, dst) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i % w, i / w);
+        if !at(x, y) {
+            continue;
+        }
         let mut rgba = [255u8; 3];
         for (ch, v) in rgba.iter_mut().enumerate() {
             let mut window = [0u8; 9];
@@ -461,11 +723,14 @@ fn median3(image: &OcrImage) -> OcrImage {
     OcrImage::new(image.width, image.height, out).unwrap_or_else(|_| image.clone())
 }
 
-/// The Sauvola ink mask: local thresholding with the documented window — 8 pixels wide, the
-/// 8 pixels from −4 to +3 (the end is exclusive, so `x0..x1` is exactly `x−4..=x+3`), k 0.34 —
-/// through an integral image. A pixel is ink when its grey is at or under the local
-/// threshold.
-fn sauvola_mask(image: &OcrImage) -> Vec<bool> {
+/// The Sauvola ink masks, `(ink, faint)`: local thresholding with the documented window — 8
+/// pixels wide, the 8 pixels from −4 to +3 (the end is exclusive, so `x0..x1` is exactly
+/// `x−4..=x+3`), k 0.34 — through an integral image. A pixel is ink when its grey is at or
+/// under the local threshold. It is faint when it is no lighter than its window's mean: next to
+/// ink that holds for the rest of the stroke and never for flat paper, whose window the ink
+/// darkens. "No lighter" and not "darker", because in the middle of a stroke as wide as the
+/// window every pixel equals the mean.
+fn sauvola_masks(image: &OcrImage) -> (Vec<bool>, Vec<bool>) {
     let (w, h) = (image.width as usize, image.height as usize);
     let gray = grayscale(image);
     // Integral sums and square sums, (w+1)×(h+1), so any window sum is four lookups.
@@ -488,8 +753,9 @@ fn sauvola_mask(image: &OcrImage) -> Vec<bool> {
     let (k, r) = (0.34f64, 128.0f64);
     let half = 4usize;
     let mut ink = vec![false; w * h];
-    for (y, row) in ink.chunks_exact_mut(w).enumerate() {
-        for (x, dst) in row.iter_mut().enumerate() {
+    let mut faint = vec![false; w * h];
+    for (y, (row, faint_row)) in ink.chunks_exact_mut(w).zip(faint.chunks_exact_mut(w)).enumerate() {
+        for (x, (dst, faint_dst)) in row.iter_mut().zip(faint_row).enumerate() {
             let (x0, y0) = (x.saturating_sub(half), y.saturating_sub(half));
             // Exclusive end: the window covers −4..=+3, 8 pixels on a side (an end of
             // `x + half + 1` would make it 9 and disagree with the documented window).
@@ -498,21 +764,24 @@ fn sauvola_mask(image: &OcrImage) -> Vec<bool> {
             let sum = rect_sum(&sums, stride, x0, y0, x1, y1);
             let sq = rect_sum(&squares, stride, x0, y0, x1, y1);
             let mean = sum / n;
-            let var = (sq / n - mean * mean).max(0.0);
-            let threshold = mean * (1.0 + k * (var.sqrt() / r - 1.0));
-            *dst = matches!(gray.get(y * w + x), Some(&g) if f64::from(g) <= threshold);
+            let deviation = (sq / n - mean * mean).max(0.0).sqrt();
+            let threshold = mean * (1.0 + k * (deviation / r - 1.0));
+            let g = gray.get(y * w + x).copied().map_or(255.0, f64::from);
+            *dst = g <= threshold;
+            *faint_dst = g <= mean;
         }
     }
-    ink
+    (ink, faint)
 }
 
-/// Sauvola binarization through [`sauvola_mask`], followed by a one-pixel dilation of the ink:
-/// ink goes to black, paper to white, alpha preserved.
+/// Sauvola binarization through [`sauvola_masks`], followed by a one-pixel growth of the ink
+/// into faint pixels: ink goes to black, paper to white, alpha preserved.
 fn sauvola(image: &OcrImage) -> OcrImage {
     let (w, h) = (image.width as usize, image.height as usize);
-    // One dilation keeps anti-aliased strokes whole: a thresholded edge pixel that flaked off
-    // rejoins its stroke (slightly bold beats broken, for reading).
-    let ink = dilate1(&sauvola_mask(image), w, h);
+    // The growth keeps faint strokes whole: a pixel the threshold dropped rejoins its stroke.
+    // Growing into paper as well would close the gaps between letters and words.
+    let (ink, faint) = sauvola_masks(image);
+    let ink = grow1(&ink, &faint, w, h);
     let mut out = image.rgba.clone();
     for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let v = if ink.get(i).copied().unwrap_or(false) { 0u8 } else { 255u8 };
@@ -523,8 +792,9 @@ fn sauvola(image: &OcrImage) -> OcrImage {
     OcrImage::new(image.width, image.height, out).unwrap_or_else(|_| image.clone())
 }
 
-/// Grow the ink mask by one pixel (8-neighbourhood, edges clamped by the bounds checks).
-fn dilate1(ink: &[bool], w: usize, h: usize) -> Vec<bool> {
+/// Grow the ink mask by one pixel into the pixels of `into` (8-neighbourhood, edges clamped by
+/// the bounds checks).
+fn grow1(ink: &[bool], into: &[bool], w: usize, h: usize) -> Vec<bool> {
     let mut out = ink.to_vec();
     for y in 0..h {
         for x in 0..w {
@@ -537,7 +807,8 @@ fn dilate1(ink: &[bool], w: usize, h: usize) -> Vec<bool> {
                     if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
                         continue;
                     }
-                    if let Some(o) = out.get_mut(ny as usize * w + nx as usize) {
+                    let n = ny as usize * w + nx as usize;
+                    if let (Some(o), Some(true)) = (out.get_mut(n), into.get(n)) {
                         *o = true;
                     }
                 }
@@ -701,6 +972,25 @@ mod tests {
         assert_eq!((p.image.width, p.image.height), (src.width, src.height));
         assert_eq!(p.dpi, 72.0, "the render's own resolution");
         assert_eq!(p.inverse_transform, InverseTransform::identity());
+    }
+
+    /// Auto-rotate alone enlarges nothing: the profile and the judge need no letter-sized
+    /// strokes, and a page that is turned upright, or left as it is, is read as rendered.
+    #[test]
+    fn auto_rotate_alone_reads_a_scan_at_its_own_resolution() {
+        let on = PreprocessOptions { auto_rotate: true, ..Default::default() };
+        let src = l_line();
+        let p = preprocess(src.clone(), 72.0, &on).unwrap();
+        assert_eq!(p.image.rgba, src.rgba, "an upright page is passed through");
+        assert_eq!(p.dpi, 72.0, "the render's own resolution");
+        assert_eq!(p.inverse_transform, InverseTransform::identity());
+        let turned = rotated(1);
+        let p = preprocess(turned.clone(), 150.0, &on).unwrap();
+        assert_eq!((p.image.width, p.image.height), (turned.height, turned.width), "turned, not enlarged");
+        assert_eq!(p.dpi, 150.0);
+        // A stroke step on top brings the enlargement back.
+        let p = preprocess(src, 150.0, &PreprocessOptions { auto_rotate: true, denoise: true, ..Default::default() }).unwrap();
+        assert_eq!(p.dpi, 300.0);
     }
 
     /// The upscale refuses to break the side cap.
@@ -906,7 +1196,328 @@ mod tests {
         assert!(unchanged.iter().all(|v| v.is_nan()), "{unchanged:?}");
     }
 
-    /// The one-pixel dilation is load-bearing, pinned with a fixture that fragments without
+    fn gray_at(img: &mut OcrImage, x: u32, y: u32, v: u8) {
+        let o = ((y * img.width + x) * 4) as usize;
+        if let Some(p) = img.rgba.get_mut(o..o + 3) {
+            p.copy_from_slice(&[v, v, v]);
+        }
+    }
+
+    /// On a clean page denoising takes the isolated specks and leaves strokes one pixel wide
+    /// (the crossbar of an "e" on a 1-bit scan), which a median over the whole page erases.
+    #[test]
+    fn denoise_keeps_thin_strokes_on_a_clean_page() {
+        let mut src = white(64, 64);
+        fill(&mut src, 10, 20, 30, 1);
+        let bar = src.clone();
+        fill(&mut src, 50, 50, 1, 1);
+        let p = preprocess(src, 300.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+        assert!(p.image.rgba == bar.rgba, "the speck is gone and the bar is whole");
+    }
+
+    /// Under 300 dpi a full stop can be a single pixel: denoising must not turn "2.5" into "25".
+    #[test]
+    fn denoise_keeps_a_one_pixel_decimal_point_on_a_low_dpi_scan() {
+        let mut src = white(30, 30);
+        fill(&mut src, 8, 8, 2, 12); // a digit's stem
+        fill(&mut src, 13, 19, 1, 1); // the point after it
+        let p = preprocess(src, 100.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+        assert_eq!(p.image.width, 90);
+        assert!(p.image.byte(40.0, 58.0, 0) < 128, "the point is still dark");
+    }
+
+    /// The same point in a small crop, away from its digits, is not a speckled page either.
+    #[test]
+    fn denoise_keeps_a_one_pixel_point_in_a_small_low_dpi_crop() {
+        let mut src = white(64, 32);
+        fill(&mut src, 20, 8, 2, 12);
+        fill(&mut src, 40, 19, 1, 1);
+        let p = preprocess(src, 100.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+        assert!(p.image.byte(121.0, 58.0, 0) < 128, "the point is still dark");
+    }
+
+    /// A few points far from any stroke do not make a clean page under 300 dpi a speckled one.
+    #[test]
+    fn denoise_keeps_a_few_scattered_points_on_a_low_dpi_scan() {
+        let mut src = white(200, 240);
+        let points = || (0..12u32).map(|i| (10 + i * 53 % 180, 15 + i * 18));
+        for (x, y) in points() {
+            fill(&mut src, x, y, 1, 1);
+        }
+        let p = preprocess(src, 100.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+        assert!(points().all(|(x, y)| p.image.byte(f64::from(x * 3 + 1), f64::from(y * 3 + 1), 0) < 128));
+    }
+
+    /// A clean table ruled all over in dotted lines, straight or on a slant, is only enlarged.
+    #[test]
+    fn denoise_leaves_a_table_in_dotted_lines_alone_on_a_low_dpi_scan() {
+        for slant in [0, 1] {
+            let mut src = white(320, 400);
+            for along in (0..300u32).step_by(4) {
+                for across in (20..380u32).step_by(20) {
+                    fill(&mut src, 10 + along, across + slant * along / 20, 1, 1);
+                }
+            }
+            for y in (28..380).step_by(60) {
+                for x in (30..90).step_by(6) {
+                    fill(&mut src, x, y, 1, 8); // letters
+                    fill(&mut src, x, y + 4, 3, 1);
+                }
+            }
+            let p = preprocess(src.clone(), 100.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+            assert!(p.image.rgba == resize_bilinear(&src, 3.0).unwrap().rgba, "slant: {slant}");
+        }
+    }
+
+    /// A black-and-white scan under 300 dpi with a few specks all over loses them, touching ones
+    /// included, and keeps a stroke one pixel wide but for the pixel at each end.
+    #[test]
+    fn denoise_clears_a_lightly_speckled_low_dpi_scan() {
+        for per_mille in [3, 10] {
+            let mut src = white(200, 240);
+            fill(&mut src, 20, 10, 160, 1);
+            let mut seed = 7u64;
+            for y in 20..240 {
+                for x in 0..200 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    if (seed >> 33) % 1000 < per_mille {
+                        fill(&mut src, x, y, 1, 1);
+                    }
+                }
+            }
+            // Dark pixels under the stroke.
+            let dark = |img: &OcrImage, top: u32| grayscale(img).iter().skip((img.width * top) as usize).filter(|&&g| g < 128).count();
+            let p = preprocess(src.clone(), 200.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+            assert!(dark(&p.image, 30) * 10 < dark(&src, 20), "{per_mille}: {} from {}", dark(&p.image, 30), dark(&src, 20));
+            // The stroke is 30..270 once enlarged.
+            assert!((32..268).all(|x| p.image.byte(f64::from(x), 15.0, 0) < 128), "{per_mille}: the stroke is unbroken");
+        }
+    }
+
+    /// Under 100 dpi a lightly speckled page keeps the ends of strokes one pixel wide, which taking
+    /// its specks would eat. A 100 dpi scan whose page box was rounded up still loses its specks.
+    #[test]
+    fn denoise_keeps_the_ends_of_thin_strokes_on_a_speckled_72_dpi_scan() {
+        let mut src = white(200, 240);
+        for x in (20..180).step_by(10) {
+            fill(&mut src, x, 6, 1, 8);
+        }
+        let mut seed = 7u64;
+        for y in 20..240 {
+            for x in 0..200 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                if (seed >> 33) % 1000 < 3 {
+                    fill(&mut src, x, y, 1, 1);
+                }
+            }
+        }
+        let read = |dpi: f32| preprocess(src.clone(), dpi, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap().image;
+        let low = read(72.0);
+        // The middle of a source pixel once enlarged.
+        let mid = |i: u32| ((f64::from(i) + 0.5) * 300.0 / 72.0).floor();
+        assert!((20..180).step_by(10).all(|x| low.byte(mid(x), mid(6), 0) < 128 && low.byte(mid(x), mid(13), 0) < 128));
+        let dark = |img: &OcrImage, top: u32| grayscale(img).iter().skip((img.width * top) as usize).filter(|&&g| g < 128).count();
+        assert!(dark(&read(99.9), 60) * 10 < dark(&src, 20));
+    }
+
+    /// 300 dpi short by a rounding error is still 300 dpi: specks go and nothing is enlarged.
+    #[test]
+    fn denoise_takes_a_rounded_300_dpi_for_300() {
+        let mut src = white(32, 32);
+        fill(&mut src, 15, 15, 1, 1);
+        let p = preprocess(src, 299.99997, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+        assert!(p.image.rgba == white(32, 32).rgba);
+    }
+
+    /// Black pixels scattered over a white page are noise, touching ones included.
+    #[test]
+    fn denoise_clears_salt_and_pepper() {
+        for percent in [10, 25] {
+            let mut src = white(64, 64);
+            let mut seed = 7u64;
+            for y in 0..64 {
+                for x in 0..64 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    if (seed >> 33) % 100 < percent {
+                        gray_at(&mut src, x, y, 0);
+                    }
+                }
+            }
+            let black = |img: &OcrImage| grayscale(img).iter().filter(|&&g| g < 128).count();
+            let p = preprocess(src.clone(), 300.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+            assert!(black(&p.image) * 3 < black(&src), "{percent}%: {} from {}", black(&p.image), black(&src));
+        }
+    }
+
+    /// A page that is noisy all over is still smoothed by the median.
+    #[test]
+    fn denoise_smooths_a_noisy_grey_page() {
+        let src = noisy_page();
+        let p = preprocess(src.clone(), 300.0, &PreprocessOptions { denoise: true, ..Default::default() }).unwrap();
+        // The paper above the bar.
+        let spread = |img: &OcrImage| {
+            let paper: Vec<i32> = grayscale(img).iter().take(64 * 16).map(|&g| i32::from(g)).collect();
+            paper.iter().map(|g| (g - 190).abs()).sum::<i32>()
+        };
+        assert!(spread(&p.image) * 3 < spread(&src) * 2, "{} from {}", spread(&p.image), spread(&src));
+    }
+
+    /// Grey paper (190 ± 40, from a fixed generator) with a bar of dark ink across it.
+    fn noisy_page() -> OcrImage {
+        let mut img = white(64, 64);
+        let mut seed = 7u64;
+        for y in 0..64 {
+            for x in 0..64 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let noise = ((seed >> 33) % 81) as u8;
+                let paper = if (28..34).contains(&y) { 10 } else { 150 };
+                gray_at(&mut img, x, y, paper + noise);
+            }
+        }
+        img
+    }
+
+    /// A page that is already black and white is read as scanned: binarizing neither thickens
+    /// its strokes nor enlarges it.
+    #[test]
+    fn binarize_leaves_a_bilevel_page_alone() {
+        let src = l_line();
+        let p = preprocess(src.clone(), 200.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        assert_eq!((p.image.width, p.image.height), (src.width, src.height));
+        assert!(p.image.rgba == src.rgba);
+    }
+
+    /// A 1-bit scan drawn a hair smaller has grey edges, and is still black and white.
+    #[test]
+    fn binarize_leaves_a_bilevel_page_with_blended_edges_alone() {
+        let mut src = white(64, 64);
+        for y in 10..54 {
+            for (x, v) in [(20, 128), (21, 0), (22, 0), (23, 0), (24, 128)] {
+                gray_at(&mut src, x, y, v);
+            }
+        }
+        let p = preprocess(src.clone(), 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        assert!(p.image.rgba == src.rgba);
+    }
+
+    /// White margins do not turn a grey stroke into a black-and-white page.
+    #[test]
+    fn binarize_inks_a_grey_stroke_whatever_the_margins() {
+        let mut src = white(300, 300);
+        for y in 150..152 {
+            for x in 100..144 {
+                gray_at(&mut src, x, y, 70);
+            }
+        }
+        let p = preprocess(src, 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        assert!((100..144).all(|x| p.image.byte(f64::from(x), 150.0, 0) == 0));
+    }
+
+    /// A grey stroke in the last column or row, as a region crop can leave one, is inked like any
+    /// other.
+    #[test]
+    fn binarize_inks_a_grey_stroke_on_the_last_column_or_row() {
+        for down in [true, false] {
+            let at = |i: u32| if down { (63, i) } else { (i, 63) };
+            let mut src = white(64, 64);
+            for (x, y) in (10..54).map(at) {
+                gray_at(&mut src, x, y, 70);
+            }
+            let p = preprocess(src, 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+            assert!((10..54).map(at).all(|(x, y)| p.image.byte(f64::from(x), f64::from(y), 0) == 0), "down: {down}");
+        }
+    }
+
+    /// Black running off the right and bottom of the page, its last column and row blended with the
+    /// white outside, is still black and white.
+    #[test]
+    fn binarize_leaves_black_blended_with_the_outside_of_the_page_alone() {
+        let mut src = white(64, 64);
+        for y in 40..64 {
+            for x in 40..64 {
+                gray_at(&mut src, x, y, if x == 63 || y == 63 { 128 } else { 0 });
+            }
+        }
+        let p = preprocess(src.clone(), 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        assert!(p.image.rgba == src.rgba);
+    }
+
+    /// Binarizing clean grey type keeps the gap between two strokes open.
+    #[test]
+    fn binarize_keeps_a_narrow_gap_between_strokes_open() {
+        let mut src = white(64, 64);
+        for y in 10..50 {
+            for x in (20..24).chain(26..30) {
+                gray_at(&mut src, x, y, 40);
+            }
+        }
+        let p = preprocess(src, 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        assert_eq!([22.0, 24.0, 25.0, 27.0].map(|x| p.image.byte(x, 30.0, 0)), [0, 255, 255, 0]);
+    }
+
+    /// Black type on a dark band (pure red has a grey of 76) of a white page stays readable: the
+    /// band around the letters turns white, not black.
+    #[test]
+    fn binarize_keeps_black_type_on_a_dark_band_readable() {
+        let mut src = white(80, 80);
+        for y in 15..65 {
+            for x in 10..70 {
+                gray_at(&mut src, x, y, 76);
+            }
+        }
+        fill(&mut src, 30, 25, 4, 25);
+        let p = preprocess(src, 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        for y in 25..50u32 {
+            let row = |x: u32| p.image.byte(f64::from(x), f64::from(y), 0);
+            assert!((30..34).all(|x| row(x) == 0), "the stem is ink at y={y}");
+            assert!((24..29).chain(35..40).all(|x| row(x) == 255), "the band beside it is white at y={y}");
+        }
+    }
+
+    /// A pale stroke on grey paper is not broken along its length, and the paper stays white.
+    #[test]
+    fn binarize_keeps_a_pale_stroke_unbroken() {
+        let mut src = white(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let stroke = (10..50).contains(&y) && (18..23).contains(&x);
+                let ink = if y % 2 == 0 { 127 } else { 133 };
+                gray_at(&mut src, x, y, if stroke { ink } else { 210 });
+            }
+        }
+        let p = preprocess(src, 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        for y in 10..50u32 {
+            let row = |x: u32| p.image.byte(f64::from(x), f64::from(y), 0);
+            assert!((18..23).any(|x| row(x) == 0), "the stroke is broken at y={y}");
+            assert!((0..18).chain(23..64).all(|x| row(x) == 255), "the paper is inked at y={y}");
+        }
+    }
+
+    /// A stroke as wide as the window has no paper in the window of its middle pixels; they stay
+    /// ink with the rest.
+    #[test]
+    fn binarize_does_not_hollow_a_stroke_as_wide_as_the_window() {
+        let mut src = white(64, 64);
+        for y in 10..54 {
+            for x in 20..28 {
+                gray_at(&mut src, x, y, 40);
+            }
+        }
+        let p = preprocess(src, 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
+        assert!((20..28).all(|x| p.image.byte(f64::from(x), 30.0, 0) == 0));
+    }
+
+    /// Denoised and binarized, a noisy grey page comes out as black ink on white paper.
+    #[test]
+    fn a_noisy_grey_page_is_cleaned() {
+        let options = PreprocessOptions { denoise: true, binarize: true, ..Default::default() };
+        let gray = grayscale(&preprocess(noisy_page(), 300.0, &options).unwrap().image);
+        let inked = |rows: std::ops::Range<usize>| gray.iter().skip(rows.start * 64).take(rows.len() * 64).filter(|&&g| g == 0).count();
+        assert!(inked(29..33) * 10 > 9 * 4 * 64, "the bar is solid");
+        assert_eq!(inked(0..26) + inked(36..64), 0, "the paper is white");
+    }
+
+    /// The one-pixel growth is load-bearing, pinned with a fixture that fragments without
     /// it: a thin anti-aliased-looking stroke on a grey scan (alternating dark and light
     /// pixels) — the raw Sauvola mask drops the light runs (the local window sits on a grey
     /// page, so the threshold falls below them), while the binarized image keeps the stroke
@@ -930,13 +1541,14 @@ mod tests {
             let v = if (x / 2) % 2 == 0 { 110 } else { 170 };
             set(&mut src, x, 32, v);
         }
-        let mask = sauvola_mask(&src);
+        let (mask, _) = sauvola_masks(&src);
         let at = |x: u32, y: u32| mask[y as usize * w as usize + x as usize];
         let dropped: Vec<u32> = (12..52).filter(|&x| !at(x, 32)).collect();
         assert!(!dropped.is_empty(), "without the dilation the stroke fragments: these stroke pixels fall under the threshold at {dropped:?}");
         let p = preprocess(src, 300.0, &PreprocessOptions { binarize: true, ..Default::default() }).unwrap();
-        // With the dilation the stroke is whole: every position on it has ink within its
-        // 8-neighbourhood.
+        // With the growth the stroke is whole, and the paper beside it stays white.
+        assert!((12..52).all(|x| p.image.byte(f64::from(x), 32.0, 0) == 0), "the light runs rejoin the stroke");
+        assert!((12..52).all(|x| p.image.byte(f64::from(x), 33.0, 0) == 255), "the paper is not inked");
         for x in 12..=51u32 {
             let ink_near = (-1i32..=1).any(|dy| {
                 (-1i32..=1).any(|dx| {
@@ -969,5 +1581,219 @@ mod tests {
                 assert!((sy - expected).abs() < 2.0, "{degrees}° x={x}: ({sx}, {sy}), the source line is at {expected}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod orientation_tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+
+    fn white(w: u32, h: u32) -> OcrImage {
+        OcrImage::new(w, h, vec![255u8; (w * h * 4) as usize]).unwrap()
+    }
+
+    fn fill(image: &mut OcrImage, x0: u32, y0: u32, x1: u32, y1: u32) {
+        for y in y0..y1.min(image.height) {
+            for x in x0..x1.min(image.width) {
+                let i = ((y * image.width + x) * 4) as usize;
+                image.rgba[i..i + 3].copy_from_slice(&[0, 0, 0]);
+            }
+        }
+    }
+
+    /// Five lines of "text": rows of letters drawn as a stem with a foot, so the lines band
+    /// along one axis and sit heavy on their baselines: the profile is clear about this page.
+    fn text_page() -> OcrImage {
+        let mut page = white(400, 300);
+        for line in 0..5 {
+            let top = 40 + line * 50;
+            for x in (40..360).step_by(20) {
+                fill(&mut page, x, top, x + 4, top + 14);
+                fill(&mut page, x, top + 8, x + 12, top + 14);
+            }
+        }
+        page
+    }
+
+    /// Lines both ways at one spacing, as a ruled form or line art: the profile can't tell.
+    fn grid(w: u32, h: u32) -> OcrImage {
+        let mut page = white(w, h);
+        for y in (20..h).step_by(40) {
+            fill(&mut page, 0, y, w, y + 2);
+        }
+        for x in (20..w).step_by(40) {
+            fill(&mut page, x, 0, x + 2, h);
+        }
+        page
+    }
+
+    /// An upright ruled form with a caption against each column rule, as a packing slip's field
+    /// labels sit: the rules band sharply across the page and the captions make every band
+    /// lopsided, so the ink's profile alone would turn the page sideways (#8484).
+    fn form() -> OcrImage {
+        let mut page = white(400, 300);
+        for x in (20..400).step_by(40) {
+            fill(&mut page, x, 0, x + 2, 300);
+            for top in [60, 140, 220] {
+                fill(&mut page, x + 2, top, x + 22, top + 14);
+            }
+        }
+        page
+    }
+
+    fn landscape_reads(image: &OcrImage) -> Option<usize> {
+        Some(if image.width > image.height { 10 } else { 0 })
+    }
+
+    fn portrait_reads(image: &OcrImage) -> Option<usize> {
+        Some(if image.height > image.width { 10 } else { 0 })
+    }
+
+    /// The sideways turns, which are the ones a scanner makes; the profile reads this page
+    /// upside down as upright, a weakness of its bottom-heaviness measure that is not at issue here.
+    #[test]
+    fn a_judge_confirms_or_declines_the_profiles_turn() {
+        for k in [1, 3] {
+            let turned = rotate_quarter_turns(&text_page(), k);
+            let Some(Profile::Clear(answer)) = profile_orientation(&turned) else { panic!("k={k}: the profile should be clear") };
+            assert_ne!(answer, 0, "k={k}");
+            assert_eq!(choose_orientation(&turned, None).unwrap(), answer, "k={k}: without a judge the profile's answer stands");
+            // A judge that reads the page upright (landscape again) confirms the turn.
+            assert_eq!(choose_orientation(&turned, Some(&landscape_reads)).unwrap(), answer, "k={k}: confirmed");
+            // One that reads the page better as it stands declines it: a ruled form fooled the profile.
+            let as_it_stands = |image: &OcrImage| Some(if (image.width > image.height) == (turned.width > turned.height) { 10 } else { 0 });
+            assert_eq!(choose_orientation(&turned, Some(&as_it_stands)).unwrap(), 0, "k={k}: declined");
+            // One that can't read any turn leaves the profile's answer in place.
+            assert_eq!(choose_orientation(&turned, Some(&|_: &OcrImage| None)).unwrap(), answer, "k={k}: unread");
+        }
+        // An upright page the profile is clear about is not put to the judge at all.
+        let calls = Cell::new(0);
+        let counting = |_: &OcrImage| {
+            calls.set(calls.get() + 1);
+            Some(0)
+        };
+        assert_eq!(choose_orientation(&text_page(), Some(&counting)).unwrap(), 0);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn an_unsure_profile_puts_all_four_turns_to_the_judge() {
+        let page = grid(400, 400);
+        assert_eq!(profile_orientation(&page), Some(Profile::Unsure));
+        assert_eq!(choose_orientation(&page, None).unwrap(), 0, "without a judge an unsure profile is a no-op");
+        // The judge sees the turns in order; the one that reads best wins.
+        let scripted = |scores: [usize; 4]| {
+            let next = Cell::new(0usize);
+            move |_: &OcrImage| {
+                let i = next.get();
+                next.set(i + 1);
+                scores.get(i).copied()
+            }
+        };
+        let reads_third = scripted([1, 1, 1, 9]);
+        assert_eq!(choose_orientation(&page, Some(&reads_third)).unwrap(), 3);
+        // A word or two over the page as it stands is noise, not a reading; three is one.
+        let within_noise = scripted([5, 7, 5, 5]);
+        assert_eq!(choose_orientation(&page, Some(&within_noise)).unwrap(), 0);
+        let clearly_better = scripted([5, 8, 5, 5]);
+        assert_eq!(choose_orientation(&page, Some(&clearly_better)).unwrap(), 1);
+        // Through preprocessing: the page comes back turned, with the exact way back.
+        let p = preprocess_with_judge(page.clone(), 300.0, &PreprocessOptions { auto_rotate: true, ..Default::default() }, Some(&portrait_reads))
+            .unwrap();
+        assert_eq!((p.image.width, p.image.height), (400, 400));
+        let p = preprocess_with_judge(grid(400, 300), 300.0, &PreprocessOptions { auto_rotate: true, ..Default::default() }, Some(&portrait_reads))
+            .unwrap();
+        assert_eq!((p.image.width, p.image.height), (300, 400), "turned to the way the judge reads");
+        let (x, y) = p.inverse_transform.apply(0.0, 0.0);
+        assert!(x.is_finite() && y.is_finite());
+    }
+
+    /// The #8484 geometry drawn in code, the half `an_unsure_profile_puts_all_four_turns_to_the_judge`
+    /// does not cover: an upright form the profile would turn sideways stays as it is when the
+    /// judge reads it better that way. Without a judge the profile's turn is made, as before.
+    #[test]
+    fn an_upright_form_the_profile_would_turn_is_left_alone_by_the_judge() {
+        let page = form();
+        let Some(Profile::Clear(turn)) = profile_orientation(&page) else { panic!("the form fools the profile") };
+        assert!(turn == 1 || turn == 3, "the profile would turn the upright form sideways: {turn}");
+        assert_eq!(choose_orientation(&page, None).unwrap(), turn, "without a judge the profile's turn stands");
+        // The judge reads the form as it stands (landscape) and nothing turned: the turn is declined.
+        assert_eq!(choose_orientation(&page, Some(&landscape_reads)).unwrap(), 0);
+        let p = preprocess_with_judge(page, 300.0, &PreprocessOptions { auto_rotate: true, ..Default::default() }, Some(&landscape_reads)).unwrap();
+        assert_eq!((p.image.width, p.image.height), (400, 300));
+        assert_eq!(p.inverse_transform, InverseTransform::identity());
+    }
+
+    /// An image with nothing to profile, under 32 px on a side or without ink, is left as it is
+    /// and never shown to the judge, whatever the judge would make of its turns.
+    #[test]
+    fn images_with_nothing_to_profile_are_never_judged() {
+        let mut tiny = white(31, 31);
+        fill(&mut tiny, 4, 10, 28, 13);
+        let blank = white(200, 150);
+        for (name, page) in [("31x31 with ink", tiny), ("blank 200x150", blank)] {
+            assert_eq!(profile_orientation(&page), None, "{name}");
+            // A judge that would read every turn better than the page as it stands.
+            let calls = Cell::new(0usize);
+            let turns_everything = |_: &OcrImage| {
+                calls.set(calls.get() + 1);
+                Some(if calls.get() == 1 { 0 } else { 4 })
+            };
+            assert_eq!(choose_orientation(&page, Some(&turns_everything)).unwrap(), 0, "{name}");
+            let (w, h) = (page.width, page.height);
+            let p =
+                preprocess_with_judge(page, 300.0, &PreprocessOptions { auto_rotate: true, ..Default::default() }, Some(&turns_everything)).unwrap();
+            assert_eq!((p.image.width, p.image.height), (w, h), "{name}");
+            assert_eq!(p.inverse_transform, InverseTransform::identity(), "{name}");
+            assert_eq!(calls.get(), 0, "{name}: the judge was never asked");
+        }
+    }
+
+    /// Text read sideways comes to almost nothing, so a page the judge reads well as it stands
+    /// is upright or upside down, and only the upside-down turn is put to it.
+    #[test]
+    fn a_page_that_reads_well_as_it_stands_is_checked_for_the_upside_down_turn_only() {
+        let page = grid(400, 300);
+        assert_eq!(profile_orientation(&page), Some(Profile::Unsure));
+        // The sizes the judge is shown tell the sideways turns from the other two.
+        let shown = RefCell::new(Vec::new());
+        let seen = &shown;
+        let scripted = |scores: &'static [usize]| {
+            let next = Cell::new(0usize);
+            move |image: &OcrImage| {
+                seen.borrow_mut().push((image.width, image.height));
+                let i = next.get();
+                next.set(i + 1);
+                scores.get(i).copied()
+            }
+        };
+        let reads_well = scripted(&[READS_WELL, 3]);
+        assert_eq!(choose_orientation(&page, Some(&reads_well)).unwrap(), 0);
+        assert_eq!(shown.borrow().as_slice(), &[(400, 300), (400, 300)], "as it stands, then upside down; no sideways reading");
+        // An upside-down page reads well either way and better turned.
+        shown.borrow_mut().clear();
+        let upside_down = scripted(&[READS_WELL, READS_WELL + JUDGE_MARGIN + 1]);
+        assert_eq!(choose_orientation(&page, Some(&upside_down)).unwrap(), 2);
+        assert_eq!(shown.borrow().len(), 2);
+        // One word short of reading well, and all three turns are read.
+        shown.borrow_mut().clear();
+        let reads_poorly = scripted(&[READS_WELL - 1, 0, 0, READS_WELL + JUDGE_MARGIN + 1]);
+        assert_eq!(choose_orientation(&page, Some(&reads_poorly)).unwrap(), 3);
+        assert_eq!(shown.borrow().as_slice(), &[(400, 300), (300, 400), (400, 300), (300, 400)]);
+    }
+
+    #[test]
+    fn the_judge_is_shown_a_small_page() {
+        let page = grid(2400, 3000);
+        let largest = Cell::new(0u32);
+        let measuring = |image: &OcrImage| {
+            largest.set(largest.get().max(image.width.max(image.height)));
+            Some(0)
+        };
+        choose_orientation(&page, Some(&measuring)).unwrap();
+        assert_eq!(largest.get(), JUDGE_SIDE);
+        assert_eq!(judge_image(&grid(400, 300)).unwrap().width, 400, "a small page is shown as it is");
     }
 }

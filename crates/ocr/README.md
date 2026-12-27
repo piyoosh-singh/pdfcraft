@@ -26,10 +26,12 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   `tesseract::TesseractCli`, which drives an installed `tesseract` binary as an external
   process: never linked, bundled or downloaded. Implementations are shared across threads
   (`Send + Sync`); nothing spawns on wasm32.
-- **The tesseract process is fenced in.** The program comes from a user-configured location or
-  the PATH, never from document data (the engine validates a configured path as an absolute
-  path to an existing executable file before it is used). The language code is allow-listed
-  (`tesseract::language_code`, 12 codes) before anything reaches a process; the page image
+- **The tesseract process is fenced in.** The program comes from a user-configured location,
+  the PATH or, on Windows, its `Tesseract-OCR` install folder under the program folders (which
+  only administrators can write to), never from document data (the engine validates a
+  configured path as an absolute path to an existing executable file before it is used). The
+  language code is allow-listed
+  (`tesseract::language_code`) before anything reaches a process; the page image
   goes to a private temp file (a fresh 0700 directory holding a 0600 file on Unix) that is
   deleted afterwards; the run has a 120 s timeout, a 64 MiB output cap and a 50 000-word
   reading cap (an incomplete reading is rejected rather than applied); every failure comes back through `OcrError` with its cause named. A configured
@@ -38,6 +40,11 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   versions print it); a failed probe is remembered for 30 s, so an install that appears later
   is found without a restart. Known limit: at the timeout or the output cap only the direct
   child is killed; a wrapper script's own children may outlive it.
+- **Document languages.** Select the Tesseract engine and install the matching language data
+  separately. For Slovak, use `sk` with `slk.traineddata`. For a mixed Slovak and Czech scan,
+  `sk+cs` requires both `slk` and `ces`. Slovenian uses `sl` (`slv`). The existing OCR codes
+  `zh` and `pt` cover Simplified Chinese and Portuguese. Traditional Chinese uses `zh-hant`.
+  The interface language does not select or install an OCR model.
 - **Confidence drives review.** One classifier (`band_for`) puts a word in the High
   (≥ 90), Medium (70–89) or Low (< 70) band — the review overlay's colours, the legend and the
   counts; the batch flag rule (`low_confidence`, default threshold 60) is deliberately a
@@ -59,7 +66,13 @@ let layer = visible_text_layer(&placed, &plan);          // visible text: the ed
   it; with all of them off the raster is read exactly as rendered, and a scan at or above 300
   is left alone), then the opt-in steps —
   orientation (90°/180°/270° from projection-profile banding), deskew (± 5°, shear-scored,
-  below 0.1° is a no-op), denoise (3×3 median) and binarization (Sauvola, window 8, k 0.34).
+  below 0.1° is a no-op), denoise (3×3 median on a page with grain or salt-and-pepper noise;
+  specks of one or two pixels on a page with a few all over it, or the median again under
+  100 dpi; on a clean one isolated
+  one-pixel specks only, and none under 300 dpi, where a decimal point can be one pixel)
+  and binarization (Sauvola, window 8, k 0.34; a page already in black and
+  white, blended edges included, is left alone, and not enlarged for it, unless many of its
+  strokes are so thin that the render left them no black pixel).
   Every geometric step composes one exact affine `InverseTransform`, and callers map every
   word box back to the original raster before placing it. The heuristics are conservative and
   panic-free: too small to judge, blank, or no clear winner is a no-op, never a guess.
