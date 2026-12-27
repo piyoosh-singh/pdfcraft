@@ -1,5 +1,12 @@
-pub(crate) const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+// Common Controls 6: `TaskDialog` exists only there. A MinGW build imports it at load time (through winsafe), and
+// without this dependency Windows refuses to start the program.
+// No XML declaration: winresource writes a space before the text for MinGW, and a declaration must come first.
+pub(crate) const WINDOWS_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
   <asmv3:application>
     <asmv3:windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
@@ -19,6 +26,11 @@ mod tests {
             WINDOWS_MANIFEST
                 .contains("<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2, PerMonitor</dpiAwareness>")
         );
+    }
+
+    #[test]
+    fn loads_the_common_controls_that_have_task_dialog() {
+        assert!(WINDOWS_MANIFEST.contains("name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\""));
     }
 
     #[test]
